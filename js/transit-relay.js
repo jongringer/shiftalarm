@@ -125,13 +125,41 @@
       .finally(function () { clearTimeout(timer); });
   }
 
+  // 릴레이 동시 요청 제한 (cors.dev 등이 버스트에 지연되는 것을 방지)
+  var MAX_CONCURRENT = 4;
+  var activeFetches = 0;
+  var waitQueue = [];
+
+  function acquireSlot() {
+    return new Promise(function (resolve) {
+      function grant() {
+        activeFetches++;
+        var released = false;
+        resolve(function () {
+          if (released) return;
+          released = true;
+          activeFetches--;
+          pumpQueue();
+        });
+      }
+      if (activeFetches < MAX_CONCURRENT) grant();
+      else waitQueue.push(grant);
+    });
+  }
+  function pumpQueue() {
+    while (activeFetches < MAX_CONCURRENT && waitQueue.length) {
+      var grant = waitQueue.shift();
+      grant();
+    }
+  }
+
   // 릴레이 병렬 레이스 (hedged request)
-  //  - 상위 2개는 즉시 동시 출발, 나머지는 2초·4초 간격으로 추가 투입
+  //  - 1순위 릴레이를 먼저 보내고, 응답이 늦으면 2.5초·5초·7초 간격으로 예비 릴레이 투입
   //  - 한 개라도 유효한 응답을 주면 즉시 채택하고 나머지 요청은 중단
-  //  - 전부 실패하면 null (그동안 기다리지 않고 각 요청은 background로 정리)
+  //  - 전부 실패하면 null
   function raceRelays(target, validate, timeout) {
     var list = orderedRelays();
-    var delays = [0, 0, 2000, 4000];
+    var delays = [0, 2500, 5000, 7000];
     return new Promise(function (resolve) {
       var settled = false;
       var started = 0;
@@ -149,33 +177,37 @@
       }
 
       list.forEach(function (relay, idx) {
-        var delay = (delays[idx] != null) ? delays[idx] : 5000;
+        var delay = (delays[idx] != null) ? delays[idx] : 7000;
         setTimeout(function () {
           if (settled) return;
           started++;
-          var ac = new AbortController();
-          controllers.push(ac);
-          var t0 = Date.now();
-          var killer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, timeout);
-          fetch(relay.build(target), { cache: 'no-store', signal: ac.signal, redirect: 'follow' })
-            .then(function (res) {
-              if (!res.ok) throw new Error('HTTP ' + res.status);
-              return res.text();
-            })
-            .then(function (txt) {
-              var data = parseJsonLoose(txt);
-              if (!validate(data)) throw new Error('shape');
-              markOk(relay.id, Date.now() - t0);
-              finish({ data: data, relay: relay.id, cached: false, ageMs: 0 });
-            })
-            .catch(function () {
-              markFail(relay.id);
-            })
-            .then(function () {
-              clearTimeout(killer);
-              failed++;
-              checkEmpty();
-            });
+          acquireSlot().then(function (release) {
+            if (settled) { release(); failed++; checkEmpty(); return; }
+            var ac = new AbortController();
+            controllers.push(ac);
+            var t0 = Date.now();
+            var killer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, timeout);
+            fetch(relay.build(target), { cache: 'no-store', signal: ac.signal, redirect: 'follow' })
+              .then(function (res) {
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                return res.text();
+              })
+              .then(function (txt) {
+                var data = parseJsonLoose(txt);
+                if (!validate(data)) throw new Error('shape');
+                markOk(relay.id, Date.now() - t0);
+                finish({ data: data, relay: relay.id, cached: false, ageMs: 0 });
+              })
+              .catch(function () {
+                markFail(relay.id);
+              })
+              .then(function () {
+                clearTimeout(killer);
+                release();
+                failed++;
+                checkEmpty();
+              });
+          });
         }, delay);
       });
     });
@@ -203,7 +235,7 @@
   function fetchJson(directUrl, options) {
     options = options || {};
     var validate = options.validate || function () { return true; };
-    var timeout = options.timeout || 8000;
+    var timeout = options.timeout || 6500;
     var lastGoodKey = options.lastGoodKey || null;
     var allowDirect = (options.allowDirect !== false) && canCallDirect();
 
