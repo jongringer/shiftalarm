@@ -631,8 +631,11 @@ class TransitManager {
 
     try {
       // 버스(양천01, 603, 6620) 및 지하철(9호선) 동시 병렬 호출
-      const busPromises = config.routes.map(r =>
-        this.fetchBusArrival(r.busRouteId, r.stId, r.ord).catch(() => null)
+      // (릴레이 순간 부하를 피하도록 버스 요청만 0.25초 간격으로 살짝 분산)
+      const busPromises = config.routes.map((r, idx) =>
+        new Promise(resolve => setTimeout(resolve, idx * 250))
+          .then(() => this.fetchBusArrival(r.busRouteId, r.stId, r.ord))
+          .catch(() => null)
       );
       const subwayPromise = this.fetchSubwayArrival(subwayStationName).catch(() => null);
 

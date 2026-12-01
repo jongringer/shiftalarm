@@ -125,17 +125,58 @@
       .finally(function () { clearTimeout(timer); });
   }
 
-  // 여러 요청 중 가장 먼저 성공한 것만 채택 (나머지는 그대로 진행)
-  function firstSuccess(promises) {
+  // 릴레이 병렬 레이스 (hedged request)
+  //  - 상위 2개는 즉시 동시 출발, 나머지는 2초·4초 간격으로 추가 투입
+  //  - 한 개라도 유효한 응답을 주면 즉시 채택하고 나머지 요청은 중단
+  //  - 전부 실패하면 null (그동안 기다리지 않고 각 요청은 background로 정리)
+  function raceRelays(target, validate, timeout) {
+    var list = orderedRelays();
+    var delays = [0, 0, 2000, 4000];
     return new Promise(function (resolve) {
-      var left = promises.length;
       var settled = false;
-      if (!left) return resolve(null);
-      promises.forEach(function (p) {
-        p.then(function (v) {
-          if (!settled && v) { settled = true; resolve(v); return; }
-          if (--left === 0 && !settled) { settled = true; resolve(null); }
-        });
+      var started = 0;
+      var failed = 0;
+      var controllers = [];
+
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        controllers.forEach(function (ac) { try { ac.abort(); } catch (e) {} });
+        resolve(value);
+      }
+      function checkEmpty() {
+        if (!settled && started === list.length && failed >= started) finish(null);
+      }
+
+      list.forEach(function (relay, idx) {
+        var delay = (delays[idx] != null) ? delays[idx] : 5000;
+        setTimeout(function () {
+          if (settled) return;
+          started++;
+          var ac = new AbortController();
+          controllers.push(ac);
+          var t0 = Date.now();
+          var killer = setTimeout(function () { try { ac.abort(); } catch (e) {} }, timeout);
+          fetch(relay.build(target), { cache: 'no-store', signal: ac.signal, redirect: 'follow' })
+            .then(function (res) {
+              if (!res.ok) throw new Error('HTTP ' + res.status);
+              return res.text();
+            })
+            .then(function (txt) {
+              var data = parseJsonLoose(txt);
+              if (!validate(data)) throw new Error('shape');
+              markOk(relay.id, Date.now() - t0);
+              finish({ data: data, relay: relay.id, cached: false, ageMs: 0 });
+            })
+            .catch(function () {
+              markFail(relay.id);
+            })
+            .then(function () {
+              clearTimeout(killer);
+              failed++;
+              checkEmpty();
+            });
+        }, delay);
       });
     });
   }
@@ -162,7 +203,7 @@
   function fetchJson(directUrl, options) {
     options = options || {};
     var validate = options.validate || function () { return true; };
-    var timeout = options.timeout || 7000;
+    var timeout = options.timeout || 8000;
     var lastGoodKey = options.lastGoodKey || null;
     var allowDirect = (options.allowDirect !== false) && canCallDirect();
 
@@ -183,28 +224,12 @@
         } catch (e) { /* 릴레이로 진행 */ }
       }
 
-      // 2) HTTPS 릴레이 경쟁 (2개씩 묶어 순차 시도)
-      var list = orderedRelays();
-      var groups = [list.slice(0, 2), list.slice(2)];
-      for (var gi = 0; gi < groups.length; gi++) {
-        var group = groups[gi];
-        if (!group.length) continue;
-        var target = bustCache(directUrl);
-        var attempts = group.map(function (relay) {
-          return fetchWithTimeout(relay.build(target), timeout)
-            .then(function (r) {
-              if (!validate(r.data)) { markFail(relay.id); return null; }
-              markOk(relay.id, r.ms);
-              return { data: r.data, relay: relay.id, cached: false, ageMs: 0, ms: r.ms };
-            })
-            .catch(function () { markFail(relay.id); return null; });
-        });
-        var won = await firstSuccess(attempts);
-        if (won) {
-          lastMeta = { relay: won.relay, at: Date.now(), url: directUrl, ok: true };
-          if (lastGoodKey) saveLastGood(lastGoodKey, won.data);
-          return won;
-        }
+      // 2) HTTPS 릴레이 병렬 레이스 (상위 2개 동시 → 나머지 순차 추가 투입)
+      var won = await raceRelays(bustCache(directUrl), validate, timeout);
+      if (won) {
+        lastMeta = { relay: won.relay, at: Date.now(), url: directUrl, ok: true };
+        if (lastGoodKey) saveLastGood(lastGoodKey, won.data);
+        return won;
       }
 
       // 3) 모든 경로 실패 → 마지막 정상 수신값 (시간표로 되돌아가지 않도록)
