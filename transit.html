@@ -2445,7 +2445,7 @@
       // 1. 버스 도착 정보 (실시간 차량번호 최우선)
       const busRows = config.routes.map(r => {
         const item = busDataMap[r.routeNum];
-        const { next, next2 } = parseSeoulBus(r, item, now, nowMs);
+        const { next, next2, next3 } = parseSeoulBus(r, item, now, nowMs);
 
         // 🔴 다음 버스 UI
         let nextTimeHtml = '';
