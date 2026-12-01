@@ -2366,6 +2366,7 @@
             <div style="text-align:center; padding:24px 14px; background:#fff7ed; border-radius:16px; border:1px solid #fed7aa;">
               <div style="font-size:15px; font-weight:800; color:#b45309;">전광판을 그리는 중 오류가 발생했습니다</div>
               <p style="font-size:12px; color:#9a3412; margin-top:6px;">${String(err && err.message || err)}</p>
+              <pre style="text-align:left; font-size:10.5px; color:#7c2d12; margin-top:6px; white-space:pre-wrap; word-break:break-all; max-height:180px; overflow:auto;">${String((err && err.stack) || '').split('\n').slice(0, 6).join('\n')}</pre>
               <button type="button" onclick="location.reload()" style="margin-top:10px; padding:6px 14px; border-radius:8px; border:1px solid #fdba74; background:#fff; font-weight:700; color:#b45309; cursor:pointer;">다시 시도</button>
             </div>
           `;
