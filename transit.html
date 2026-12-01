@@ -1615,6 +1615,7 @@
   <script src="js/shift-engine.js?v=202610_m"></script>
   <script src="js/storage.js?v=202610_m"></script>
   <script src="js/timetable-15154.js?v=20260929_tt"></script>
+  <script src="js/transit-relay.js?v=20261201_v1.2.78"></script>
   <script>
     const SEOUL_BUS_KEY = 'df332cd23ac6df535a295747d46e0328dd0fd3faed11cec584c87a0ca1e7a759';
     let currentMode = 'commute';
@@ -1844,47 +1845,40 @@
       return str;
     }
 
+    // 공통 수신 래퍼: js/transit-relay.js(TransitNet)가 HTTPS 릴레이를 병렬로 붙여준다.
+    async function requestRealtimeJson(url, options = {}) {
+      if (typeof window !== 'undefined' && window.TransitNet && typeof window.TransitNet.fetchJson === 'function') {
+        try {
+          return await window.TransitNet.fetchJson(url, options);
+        } catch (e) {
+          console.warn('[TransitFull] 릴레이 수신 예외:', e?.message || e);
+        }
+      }
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!options.validate || options.validate(data)) {
+            return { data, relay: 'direct', cached: false, ageMs: 0 };
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
     async function fetchSeoulBusArrival(busRouteId, stId, ord) {
       const cacheKey = `${busRouteId}_${stId}_${ord}`;
       const directUrl = `http://ws.bus.go.kr/api/rest/arrive/getArrInfoByRoute?serviceKey=${SEOUL_BUS_KEY}&busRouteId=${busRouteId}&stId=${stId}&ord=${ord}&resultType=json`;
 
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(directUrl, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(timeoutId);
-        if (res.ok) {
-          const data = await res.json();
-          const item = data?.msgBody?.itemList?.[0];
-          if (item) {
-            busCache[cacheKey] = item;
-            return item;
-          }
-        }
-      } catch (e) {}
-
-      const proxies = [
-        url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
-      ];
-
-      for (const makeProxy of proxies) {
-        try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 8000);
-          const proxyUrl = makeProxy(directUrl);
-          const res = await fetch(proxyUrl, { cache: 'no-store', signal: controller.signal });
-          clearTimeout(timeoutId);
-          if (res.ok) {
-            const data = await res.json();
-            const item = data?.msgBody?.itemList?.[0];
-            if (item) {
-              busCache[cacheKey] = item;
-              return item;
-            }
-          }
-        } catch (err) {}
+      const res = await requestRealtimeJson(directUrl, {
+        lastGoodKey: 'full_bus_' + cacheKey,
+        validate: d => !!(d && d.msgHeader && d.msgBody && (d.msgHeader.headerCd === '0' || Array.isArray(d.msgBody.itemList)))
+      });
+      const item = res?.data?.msgBody?.itemList?.[0] || null;
+      if (item) {
+        busCache[cacheKey] = item;
+        return item;
       }
-
       return busCache[cacheKey] || null;
     }
 
@@ -1892,41 +1886,17 @@
       const cacheKey = stationName;
       const directUrl = `http://swopenAPI.seoul.go.kr/api/subway/${SEOUL_SUBWAY_KEY}/json/realtimeStationArrival/0/10/${encodeURIComponent(stationName)}`;
 
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(directUrl, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(timeoutId);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.realtimeArrivalList) {
-            subwayCache[cacheKey] = data.realtimeArrivalList;
-            return data.realtimeArrivalList;
-          }
-        }
-      } catch (e) {}
-
-      const proxies = [
-        url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
-      ];
-
-      for (const makeProxy of proxies) {
-        try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 8000);
-          const proxyUrl = makeProxy(directUrl);
-          const res = await fetch(proxyUrl, { cache: 'no-store', signal: controller.signal });
-          clearTimeout(timeoutId);
-          if (res.ok) {
-            const data = await res.json();
-            if (data && data.realtimeArrivalList) {
-              subwayCache[cacheKey] = data.realtimeArrivalList;
-              return data.realtimeArrivalList;
-            }
-          }
-        } catch (err) {}
+      const res = await requestRealtimeJson(directUrl, {
+        lastGoodKey: 'full_subway_' + cacheKey,
+        validate: d => !!(d && (Array.isArray(d.realtimeArrivalList) || d.errorMessage))
+      });
+      if (res?.data && Array.isArray(res.data.realtimeArrivalList)) {
+        subwayCache[cacheKey] = res.data.realtimeArrivalList;
+        return res.data.realtimeArrivalList;
       }
-
+      if (res?.data && res.data.errorMessage) {
+        return [];
+      }
       return subwayCache[cacheKey] || null;
     }
 
@@ -3558,44 +3528,18 @@
       const cleanArsId = String(arsId).replace(/[^0-9]/g, '');
       const directUrl = `http://ws.bus.go.kr/api/rest/stationinfo/getStationByUid?serviceKey=${stationBusApiKey}&arsId=${cleanArsId}&resultType=json`;
 
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(directUrl, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(timeoutId);
-        if (res.ok) {
-          const data = await res.json();
-          const items = data?.msgBody?.itemList;
-          if (Array.isArray(items) && items.length > 0) {
-            stationBusesCache[cleanArsId] = items;
-            return items;
-          }
-        }
-      } catch (e) {}
-
-      const proxyList = [
-        url => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
-        url => `https://corsproxy.io/?${encodeURIComponent(url)}`
-      ];
-
-      for (const makeProxy of proxyList) {
-        try {
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 3500);
-          const proxyUrl = makeProxy(directUrl);
-          const res = await fetch(proxyUrl, { cache: 'no-store', signal: controller.signal });
-          clearTimeout(timeoutId);
-          if (res.ok) {
-            const data = await res.json();
-            const items = data?.msgBody?.itemList;
-            if (Array.isArray(items) && items.length > 0) {
-              stationBusesCache[cleanArsId] = items;
-              return items;
-            }
-          }
-        } catch (err) {}
+      const res = await requestRealtimeJson(directUrl, {
+        lastGoodKey: 'full_station_' + cleanArsId,
+        validate: d => !!(d && d.msgBody && Array.isArray(d.msgBody.itemList))
+      });
+      const items = res?.data?.msgBody?.itemList;
+      if (Array.isArray(items) && items.length > 0) {
+        stationBusesCache[cleanArsId] = items;
+        return items;
       }
-
+      if (Array.isArray(items) && items.length === 0 && res && !res.cached) {
+        return [];
+      }
       return stationBusesCache[cleanArsId] || [];
     }
 

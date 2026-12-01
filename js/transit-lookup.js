@@ -1995,38 +1995,40 @@
     }
 
     // ==========================================
-    // API 통신 레이어 (직결 + 프록시 안전 fallback)
+    // API 통신 레이어 (직결 + HTTPS 릴레이 경쟁 fallback)
     // ==========================================
+
+    // 공통 수신 래퍼: js/transit-relay.js(TransitNet)가 HTTPS 릴레이를 병렬로 붙여준다.
+    async requestRealtimeJson(url, options = {}) {
+      if (typeof window !== 'undefined' && window.TransitNet && typeof window.TransitNet.fetchJson === 'function') {
+        try {
+          return await window.TransitNet.fetchJson(url, options);
+        } catch (e) {
+          console.warn('[TransitLookup] 릴레이 수신 예외:', e?.message || e);
+        }
+      }
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!options.validate || options.validate(data)) {
+            return { data, relay: 'direct', cached: false, ageMs: 0 };
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
 
     // 1. 서울시 정류소명 검색 API
     async fetchStationsByName(name) {
       const cleanName = String(name).trim();
       const directUrl = `http://ws.bus.go.kr/api/rest/stationinfo/getStationByName?serviceKey=${this.busApiKey}&stSrch=${encodeURIComponent(cleanName)}&resultType=json`;
 
-      try {
-        const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(directUrl, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(tid);
-        if (res.ok) {
-          const data = await res.json();
-          const items = data?.msgBody?.itemList;
-          if (Array.isArray(items)) return items;
-        }
-      } catch (e) {}
-
-      // CORS fallback
-      try {
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(directUrl)}`;
-        const res = await fetch(proxyUrl, { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          const items = data?.msgBody?.itemList;
-          if (Array.isArray(items)) return items;
-        }
-      } catch (e) {}
-
-      return [];
+      const res = await this.requestRealtimeJson(directUrl, {
+        validate: d => !!(d && d.msgBody && Array.isArray(d.msgBody.itemList))
+      });
+      const items = res?.data?.msgBody?.itemList;
+      return Array.isArray(items) ? items : [];
     }
 
     // 2. ARS별 전체 버스 도착정보 API (getStationByUid)
@@ -2034,36 +2036,15 @@
       const cleanArs = String(arsId).replace(/[^0-9]/g, '');
       const directUrl = `http://ws.bus.go.kr/api/rest/stationinfo/getStationByUid?serviceKey=${this.busApiKey}&arsId=${cleanArs}&resultType=json`;
 
-      // 1차 Direct
-      try {
-        const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(directUrl, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(tid);
-        if (res.ok) {
-          const data = await res.json();
-          const items = data?.msgBody?.itemList;
-          if (Array.isArray(items)) {
-            this.cache.bus[cleanArs] = items;
-            return items;
-          }
-        }
-      } catch (e) {}
-
-      // 2차 CORS 프록시
-      try {
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(directUrl)}`;
-        const res = await fetch(proxyUrl, { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          const items = data?.msgBody?.itemList;
-          if (Array.isArray(items)) {
-            this.cache.bus[cleanArs] = items;
-            return items;
-          }
-        }
-      } catch (e) {}
-
+      const res = await this.requestRealtimeJson(directUrl, {
+        lastGoodKey: 'lookup_station_' + cleanArs,
+        validate: d => !!(d && d.msgBody && Array.isArray(d.msgBody.itemList))
+      });
+      const items = res?.data?.msgBody?.itemList;
+      if (Array.isArray(items) && items.length > 0) {
+        this.cache.bus[cleanArs] = items;
+        return items;
+      }
       return this.cache.bus[cleanArs] || [];
     }
 
@@ -2072,38 +2053,19 @@
       const cleanName = stationName.replace(/역$/, '').trim();
       const directUrl = `http://swopenAPI.seoul.go.kr/api/subway/${this.subwayApiKey}/json/realtimeStationArrival/0/10/${encodeURIComponent(cleanName)}`;
 
-      // 1차 Direct
-      try {
-        const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 4000);
-        const res = await fetch(directUrl, { cache: 'no-store', signal: controller.signal });
-        clearTimeout(tid);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.realtimeArrivalList) {
-            this.cache.subway[cleanName] = data.realtimeArrivalList;
-            return data.realtimeArrivalList;
-          }
-          console.warn('[TransitLookup] 지하철 실시간 데이터 없음:', cleanName, data?.code || data?.errorMessage?.code);
-          return [];
-        }
-      } catch (e) {
-        console.warn('[TransitLookup] 지하철 직결 실패, 프록시 시도:', e?.message || e);
+      const res = await this.requestRealtimeJson(directUrl, {
+        lastGoodKey: 'lookup_subway_' + cleanName,
+        validate: d => !!(d && (Array.isArray(d.realtimeArrivalList) || d.errorMessage))
+      });
+
+      if (res?.data && Array.isArray(res.data.realtimeArrivalList)) {
+        this.cache.subway[cleanName] = res.data.realtimeArrivalList;
+        return res.data.realtimeArrivalList;
       }
-
-      // 2차 CORS 프록시
-      try {
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(directUrl)}`;
-        const res = await fetch(proxyUrl, { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.realtimeArrivalList) {
-            this.cache.subway[cleanName] = data.realtimeArrivalList;
-            return data.realtimeArrivalList;
-          }
-        }
-      } catch (e) {}
-
+      if (res?.data && res.data.errorMessage) {
+        console.warn('[TransitLookup] 지하철 실시간 데이터 없음:', cleanName, res.data.errorMessage.code);
+        return [];
+      }
       return this.cache.subway[cleanName] || [];
     }
 

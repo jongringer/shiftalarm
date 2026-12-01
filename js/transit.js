@@ -430,14 +430,53 @@ class TransitManager {
   updateRefreshStatus() {
     if (!this.lastUpdated) return;
     const timeStr = this.lastLoadedTimeStr || new Date().toLocaleTimeString('ko-KR');
-    const busStatusText = this.isLiveBus ? '버스 실시간(차량번호 연동)' : '버스 정규배차';
-    let subwayStatusText = '';
+    const busMeta = this.realtimeMeta ? this.realtimeMeta.bus : null;
+    const subMeta = this.realtimeMeta ? this.realtimeMeta.subway : null;
+    const staleMin = (meta) => Math.max(1, Math.round((meta.ageMs || 0) / 60000));
+
+    let busStatusText;
+    if (this.isLiveBus) {
+      busStatusText = (busMeta && busMeta.cached)
+        ? `버스 최근수신값(${staleMin(busMeta)}분 전)`
+        : '버스 실시간(차량번호 연동)';
+    } else {
+      busStatusText = '버스 정규배차';
+    }
+
+    let subwayStatusText;
     if (this.subwaySourceMode === 'timetable') {
       subwayStatusText = '9호선 공식시간표 계산';
+    } else if (this.isLiveSubway) {
+      subwayStatusText = (subMeta && subMeta.cached)
+        ? `9호선 최근수신값(${staleMin(subMeta)}분 전)`
+        : '9호선 실시간(열차번호 연동)';
     } else {
-      subwayStatusText = this.isLiveSubway ? '9호선 실시간(열차번호 연동)' : '9호선 실시간 대기';
+      subwayStatusText = '9호선 실시간 대기';
     }
-    this.lastUpdated.innerHTML = `전광판 갱신: ${timeStr} <span style="color:#059669; font-weight:700;">(${busStatusText} · ${subwayStatusText})</span> <span style="margin-left:6px; color:#2563eb; font-weight:700;">🔄 ${this.REFRESH_INTERVAL}초 자동 갱신 (${this.refreshCountdown}초 전)</span>`;
+
+    // 실제 수신 경로(직결 / HTTPS 릴레이 / 최근값) 표기
+    const relayLabel = (() => {
+      const ids = [busMeta?.relay, subMeta?.relay].filter(Boolean);
+      if (!ids.length) return '';
+      const uniq = Array.from(new Set(ids));
+      const text = uniq.includes('direct') ? '직결' : uniq.join('·');
+      return `<span style="color:#94a3b8; font-weight:600; font-size:11px; margin-left:4px;" title="실시간 수신 경로">· ${text}</span>`;
+    })();
+
+    this.lastUpdated.innerHTML = `전광판 갱신: ${timeStr} <span style="color:#059669; font-weight:700;">(${busStatusText} · ${subwayStatusText})</span>${relayLabel} <span style="margin-left:6px; color:#2563eb; font-weight:700;">🔄 ${this.REFRESH_INTERVAL}초 자동 갱신 (${this.refreshCountdown}초 전)</span>`;
+  }
+
+  /**
+   * 전광판 카드용 실시간 상태 배지 (직결/릴레이/최근값 구분)
+   */
+  realtimeBadge(kind) {
+    const meta = this.realtimeMeta ? this.realtimeMeta[kind] : null;
+    if (meta && meta.cached) {
+      const m = Math.max(1, Math.round((meta.ageMs || 0) / 60000));
+      return `<span class="bit-status-live" style="background:#fef3c7; color:#92400e; border-color:#fde68a;"><span class="bit-status-dot" style="background:#f59e0b; animation:none;"></span> 최근 수신 ${m}분 전</span>`;
+    }
+    const source = meta && meta.relay && meta.relay !== 'direct' ? '실시간(릴레이)' : '실시간';
+    return `<span class="bit-status-live"><span class="bit-status-dot"></span> ${kind === 'subway' ? '서울시 지하철' : '서울시 버스'}${source}</span>`;
   }
 
   formatSec(sec, walkSec = null) {
@@ -478,124 +517,92 @@ class TransitManager {
     return str;
   }
 
-  // --- 서울시 버스도착정보 직결 공공 API 호출 함수 ---
+  // --- 실시간 공공 API 수신 공통 래퍼 ---
+  // 웹(HTTPS)에서는 http 전용 공공 API가 Mixed Content로 막히므로
+  // js/transit-relay.js(TransitNet)가 HTTPS 릴레이를 병렬로 붙여 수신한다.
+  async requestRealtimeJson(url, options = {}) {
+    if (typeof window !== 'undefined' && window.TransitNet && typeof window.TransitNet.fetchJson === 'function') {
+      try {
+        return await window.TransitNet.fetchJson(url, options);
+      } catch (e) {
+        console.warn('[Transit] 릴레이 수신 예외:', e?.message || e);
+      }
+    }
+    // 릴레이 모듈 미탑재 시 기존 직접 호출로 폴백
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (!options.validate || options.validate(data)) {
+          return { data, relay: 'direct', cached: false, ageMs: 0 };
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  noteRealtimeSource(kind, res) {
+    if (!this.realtimeMeta) this.realtimeMeta = {};
+    if (!res) { this.realtimeMeta[kind] = null; return; }
+    this.realtimeMeta[kind] = {
+      relay: res.relay || null,
+      cached: !!res.cached,
+      ageMs: res.ageMs || 0,
+      at: Date.now()
+    };
+  }
+
+  // --- 서울시 버스도착정보 실시간 호출 함수 (직결 → HTTPS 릴레이 경쟁) ---
   async fetchBusArrival(busRouteId, stId, ord) {
     const cacheKey = `${busRouteId}_${stId}_${ord}`;
     const directUrl = `http://ws.bus.go.kr/api/rest/arrive/getArrInfoByRoute?serviceKey=${this.busApiKey}&busRouteId=${busRouteId}&stId=${stId}&ord=${ord}&resultType=json`;
 
-    // 1차: 직접 HTTP 통신 (Android usesCleartextTraffic 및 로컬/HTTP 환경)
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-      const res = await fetch(directUrl, {
-        cache: 'no-store',
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
+    const res = await this.requestRealtimeJson(directUrl, {
+      lastGoodKey: 'bus_' + cacheKey,
+      // headerCd 0(정상 처리)이면 정류소에 버스가 없어도 정상 응답으로 인정
+      validate: d => !!(d && d.msgHeader && d.msgBody && (d.msgHeader.headerCd === '0' || Array.isArray(d.msgBody.itemList)))
+    });
 
-      if (res.ok) {
-        const data = await res.json();
-        const item = data?.msgBody?.itemList?.[0];
-        if (item) {
-          this.busCache[cacheKey] = item;
-          return item;
-        }
-        // 직결 응답은 정상이나 데이터 없음 → 느린 프록시 재시도 생략
-        console.warn('[Transit] 버스 API 데이터 없음:', cacheKey, data?.msgHeader?.headerMsg);
-        return this.busCache[cacheKey] || null;
-      }
-    } catch (e) {
-      // Android가 아닌 웹(HTTPS) 브라우저 환경에서 Mixed Content 차단 발생 시 프록시 fallback
+    const item = res?.data?.msgBody?.itemList?.[0] || null;
+    if (item) {
+      this.busCache[cacheKey] = item;
+      this.noteRealtimeSource('bus', res);
+      return item;
     }
-
-    // 2차: 안전한 CORS/HTTPS 프록시 fallback (웹 배포 환경)
-    const proxyList = [
-      url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
-    ];
-
-    for (const makeProxy of proxyList) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        const proxyUrl = makeProxy(directUrl);
-        const res = await fetch(proxyUrl, {
-          cache: 'no-store',
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          const item = data?.msgBody?.itemList?.[0];
-          if (item) {
-            this.busCache[cacheKey] = item;
-            return item;
-          }
-        }
-      } catch (err) {
-        // 다음 프록시 시도
-      }
+    if (res && !res.cached) {
+      // 정상 응답이지만 현재 운행 중인 버스가 없는 상태
+      this.noteRealtimeSource('bus', res);
+      console.warn('[Transit] 버스 API 데이터 없음:', cacheKey, res?.data?.msgHeader?.headerMsg);
+      return null;
     }
-
+    this.noteRealtimeSource('bus', res);
     // 서버 일시 장애 시 직전 캐시 반환 (앱 크래시 방지)
     return this.busCache[cacheKey] || null;
   }
 
-  // --- 서울시 지하철 실시간 도착정보 직결 공공 API 호출 함수 ---
+  // --- 서울시 지하철 실시간 도착정보 호출 함수 (직결 → HTTPS 릴레이 경쟁) ---
   async fetchSubwayArrival(stationName) {
     const cacheKey = stationName;
     const directUrl = `http://swopenAPI.seoul.go.kr/api/subway/${this.subwayApiKey}/json/realtimeStationArrival/0/10/${encodeURIComponent(stationName)}`;
 
-    // 1차: 직접 HTTP 통신
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-      const res = await fetch(directUrl, {
-        cache: 'no-store',
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
+    const res = await this.requestRealtimeJson(directUrl, {
+      lastGoodKey: 'subway_' + cacheKey,
+      // realtimeArrivalList(빈 배열 포함) 또는 오류 메시지가 있으면 정상 응답으로 인정
+      validate: d => !!(d && (Array.isArray(d.realtimeArrivalList) || d.errorMessage))
+    });
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.realtimeArrivalList) {
-          this.subwayCache[cacheKey] = data.realtimeArrivalList;
-          return data.realtimeArrivalList;
-        }
-        // 직결 응답은 정상이나 실시간 데이터 없음(INFO-200 등) → 느린 프록시 재시도 생략, 시간표로 폴백
-        console.warn('[Transit] 지하철 실시간 데이터 없음:', stationName, data?.code || data?.errorMessage?.code, data?.message || '');
-        return [];
-      }
-    } catch (e) {
-      // 프록시 fallback
+    if (res?.data && Array.isArray(res.data.realtimeArrivalList)) {
+      this.noteRealtimeSource('subway', res);
+      this.subwayCache[cacheKey] = res.data.realtimeArrivalList;
+      return res.data.realtimeArrivalList;
+    }
+    if (res?.data && res.data.errorMessage) {
+      this.noteRealtimeSource('subway', res);
+      console.warn('[Transit] 지하철 실시간 데이터 없음:', stationName, res.data.errorMessage.code, res.data.errorMessage.message || '');
+      return [];
     }
 
-    // 2차: 안전한 CORS/HTTPS 프록시 fallback (웹 배포 환경)
-    const proxyList = [
-      url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
-    ];
-
-    for (const makeProxy of proxyList) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        const proxyUrl = makeProxy(directUrl);
-        const res = await fetch(proxyUrl, {
-          cache: 'no-store',
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.realtimeArrivalList) {
-            this.subwayCache[cacheKey] = data.realtimeArrivalList;
-            return data.realtimeArrivalList;
-          }
-        }
-      } catch (err) {}
-    }
-
+    this.noteRealtimeSource('subway', res);
     return this.subwayCache[cacheKey] || null;
   }
 
@@ -1407,9 +1414,8 @@ class TransitManager {
             </button>
           </div>
           <div style="display:flex; align-items:center; gap:6px;">
-            <span class="bit-status-live"><span class="bit-status-dot"></span> 서울시 버스실시간</span>
-            <button type="button" class="btn-timetable-toggle" onclick="window.transitManager && window.transitManager.openTimetableModal('bus')" title="공식 버스 시간표 조회" style="background:#fef3c7; color:#92400e; border:1px solid #fde68a; font-size:11px; font-weight:700; padding:2px 7px; border-radius:6px; cursor:pointer; display:inline-flex; align-items:center; gap:3px;">🗓️ 시간표</button>
-          </div>
+            ${this.realtimeBadge('bus')}
+            <button type="button" class="btn-timetable-toggle" onclick="window.transitManager && window.transitManager.openTimetableModal('bus')" title="공식 버스 시간표 조회" style="background:#fef3c7; color:#92400e; border:1px solid #fde68a; font-size:11px; font-weight:700; padding:2px 7px; border-radius:6px; cursor:pointer; display:inline-flex; align-items:center; gap:3px;">🗓️ 시간표</button>          </div>
         </div>
 
         <div class="bit-desc-row">
@@ -1594,7 +1600,9 @@ class TransitManager {
 
     const infoTipText = isTimetableMode
       ? '💡 <b>[시간표 모드]</b> 9호선 공식 역사 시간표 기준으로 도착시각 및 남은 시간을 계산합니다. 실시간 열차번호를 보시려면 상단 [⚡ 서울시 실시간]을 누르세요.'
-      : '💡 <b>[실시간 모드]</b> 서울시 공식 지하철 공공API로 열차번호 및 실시간 위치를 연동합니다. 시간표 시각으로 계산하시려면 상단 [🗓️ 시간표]를 누르세요.';
+      : (isLiveTrain
+        ? '💡 <b>[실시간 모드]</b> 서울시 공식 지하철 공공API로 열차번호 및 실시간 위치를 연동합니다. 시간표 시각으로 계산하시려면 상단 [🗓️ 시간표]를 누르세요.'
+        : '⚠️ <b>[실시간 수신 지연]</b> 지금은 실시간 열차정보 대신 9호선 공식 역사 시간표로 표시 중입니다. 25초마다 자동으로 실시간을 다시 시도합니다.');
 
     const subwayZoomKey = 'top_subway_9';
     const subwayBoost = this.getFontBoostForKey(subwayZoomKey);
@@ -1860,55 +1868,19 @@ class TransitManager {
     const cleanArsId = String(arsId).replace(/[^0-9]/g, '');
     const directUrl = `http://ws.bus.go.kr/api/rest/stationinfo/getStationByUid?serviceKey=${this.stationBusApiKey}&arsId=${cleanArsId}&resultType=json`;
 
-    // 1차: 직접 HTTP 통신
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 4000);
-      const res = await fetch(directUrl, {
-        cache: 'no-store',
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
+    const res = await this.requestRealtimeJson(directUrl, {
+      lastGoodKey: 'station_' + cleanArsId,
+      validate: d => !!(d && d.msgBody && Array.isArray(d.msgBody.itemList))
+    });
 
-      if (res.ok) {
-        const data = await res.json();
-        const items = data?.msgBody?.itemList;
-        if (Array.isArray(items) && items.length > 0) {
-          this.stationBusesCache[cleanArsId] = items;
-          return items;
-        }
-      }
-    } catch (e) {
-      // 프록시 fallback
+    const items = res?.data?.msgBody?.itemList;
+    if (Array.isArray(items) && items.length > 0) {
+      this.stationBusesCache[cleanArsId] = items;
+      return items;
     }
-
-    // 2차: 안전한 CORS/HTTPS 프록시 fallback (웹 브라우저 환경)
-    const proxyList = [
-      url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
-    ];
-
-    for (const makeProxy of proxyList) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        const proxyUrl = makeProxy(directUrl);
-        const res = await fetch(proxyUrl, {
-          cache: 'no-store',
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          const items = data?.msgBody?.itemList;
-          if (Array.isArray(items) && items.length > 0) {
-            this.stationBusesCache[cleanArsId] = items;
-            return items;
-          }
-        }
-      } catch (err) {}
+    if (Array.isArray(items) && items.length === 0 && res && !res.cached) {
+      return [];
     }
-
     return this.stationBusesCache[cleanArsId] || [];
   }
 
