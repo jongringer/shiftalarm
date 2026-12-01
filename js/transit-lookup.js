@@ -1549,6 +1549,7 @@
                 ${isFirst ? '다음 열차' : '다다음 열차'}
               </div>
               <div class="train-destination">
+                ${item.btrainNo ? `<span class="badge-train-plate" style="background:#dbeafe; color:#1e3a8a; font-size:11px; font-weight:800; padding:2px 6px; border-radius:4px; margin-right:4px;">🚇 ${this.escapeHtml(String(item.btrainNo).trim())}</span>` : ''}
                 <span class="train-head">${this.escapeHtml(lineNm)}</span>
                 ${isExpress ? `<span class="badge-express-train">⚡ 급행</span>` : `<span class="badge-normal-train">일반</span>`}
               </div>
@@ -1596,6 +1597,7 @@
                 <div class="tt-left">
                   <span class="tt-seq-tag ${isFirst ? 'seq-first' : 'seq-second'}">${isFirst ? '다음 열차' : '다다음 열차'}</span>
                   <span class="badge-live-train" style="background:#ef4444; color:#fff; font-size:11px; font-weight:800; padding:2px 6px; border-radius:4px; margin-right:4px;">⚡ 실시간</span>
+                  ${tr.btrainNo ? `<span class="badge-train-plate" style="background:#dbeafe; color:#1e3a8a; font-size:11px; font-weight:800; padding:2px 6px; border-radius:4px; margin-right:4px;">🚇 ${this.escapeHtml(String(tr.btrainNo).trim())}</span>` : ''}
                   ${isExpress ? `<span class="badge-express-train">⚡ 급행</span>` : `<span class="badge-normal-train">일반</span>`}
                   <span class="tt-dest-text">${this.escapeHtml(lineNm)}</span>
                 </div>
