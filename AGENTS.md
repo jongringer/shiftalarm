@@ -76,3 +76,14 @@
 - **알람 처리 표준:**
   - 자체 네이티브 브로드캐스트 수신기나 백그라운드 서비스를 만들지 않고, 안드로이드 순정 인텐트(`AlarmClock.ACTION_SET_ALARM`)를 통해 삼성 갤럭시 기본 시계 앱으로 알람을 안전하게 위임 전송한다.
   - 이로써 모든 국내 금융 앱 백신(AppIron, V3, FakeFinder 등)의 오탐을 원천 차단하고 100% 안전성을 영구 보장한다.
+
+## 4. 실시간 대중교통(버스·지하철) 수신 아키텍처 — 변경 금지 원칙 (v1.2.78 확정)
+- 서울시 공공 API(`ws.bus.go.kr`, `swopenapi.seoul.go.kr`)는 **HTTPS를 제공하지 않는 HTTP 전용**이다. 따라서 HTTPS 배포본(`https://kbs-4shift-5855.surge.sh`)에서는 Mixed Content로 직접 호출이 불가능하고, **반드시 HTTPS 릴레이를 경유**해야 실시간 차량번호/열차번호를 받을 수 있다.
+- 수신 경로는 `js/transit-relay.js`(전역 `TransitNet`) **한 곳에서만** 관리한다. 개별 파일에서 프록시 URL을 직접 문자열로 만들지 말 것.
+  - 1순위 `https://proxy.cors.dev/<원본URL>` (무키·무가입, GET 600회/분)
+  - 예비: allorigins → codetabs → cors.lol (hedged race: 1순위 즉시, 2.5·5·7초 간격 추가 투입, 동시 4개 제한)
+  - 릴레이 캐시 회피를 위해 `_rt` 타임스탬프 쿼리를 자동 부착하고, 성공/실패 이력은 localStorage(`shift_transit_relay_health_v1`)에 저장해 다음 호출의 우선순위를 자동 정렬한다.
+- 안드로이드 앱은 `CapacitorHttp` 네이티브 통신으로 **직결 우선**, 실패 시에만 릴레이로 폴백한다(`TransitNet.canCallDirect()`).
+- **실시간 최우선 원칙**: 역고정 시간표(`js/timetable-15154.js`)는 실시간 수신이 전면 실패했을 때만 보조로 사용하고, 그 사실을 화면(배지 `역고정(공식)`, 안내 문구)에 명시한다. 전면 실패 시에는 최근 정상 수신값(최대 20분)을 유지하되 "최근 수신 N분 전"으로 표시한다.
+- 적용 지점 3곳을 항상 함께 수정할 것: `js/transit.js`(메인 전광판), `transit.html`(전체화면 전광판), `js/transit-lookup.js`(정류장·역 검색).
+- 진단: `https://kbs-4shift-5855.surge.sh/?rttest=1` → 릴레이 연결 상태 패널, 콘솔에서 `TransitNet.status()`.
